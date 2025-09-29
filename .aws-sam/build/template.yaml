@@ -1,0 +1,164 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: minimal S3 -> SQS -> Step Functions ETL (free-tier friendly)
+Globals:
+  Function:
+    Runtime: python3.11
+    MemorySize: 128
+    Timeout: 30
+    Architectures:
+    - arm64
+Parameters:
+  ProjectPrefix:
+    Type: String
+    Default: mini-etl
+Resources:
+  RawBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName:
+        Fn::Sub: ${ProjectPrefix}-${AWS::AccountId}-raw
+  CuratedBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName:
+        Fn::Sub: ${ProjectPrefix}-${AWS::AccountId}-curated
+  Dlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName:
+        Fn::Sub: ${ProjectPrefix}-dlq
+  WorkQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName:
+        Fn::Sub: ${ProjectPrefix}-queue
+      RedrivePolicy:
+        deadLetterTargetArn:
+          Fn::GetAtt:
+          - Dlq
+          - Arn
+        maxReceiveCount: 3
+  OnS3EnqueueFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName:
+        Fn::Sub: ${ProjectPrefix}-on-s3-enqueue
+      Handler: handler.lambda_handler
+      CodeUri: OnS3EnqueueFunction
+      Policies:
+      - SQSSendMessagePolicy:
+          QueueName:
+            Fn::GetAtt:
+            - WorkQueue
+            - QueueName
+      Environment:
+        Variables:
+          QUEUE_URL:
+            Ref: WorkQueue
+      Events:
+        S3Put:
+          Type: S3
+          Properties:
+            Bucket:
+              Ref: RawBucket
+            Events: s3:ObjectCreated:*
+    Metadata:
+      SamResourceId: OnS3EnqueueFunction
+  SqsBatchReceiveFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName:
+        Fn::Sub: ${ProjectPrefix}-sqs-batch-receive
+      Handler: handler.lambda_handler
+      CodeUri: SqsBatchReceiveFunction
+      Policies:
+      - SQSPollerPolicy:
+          QueueName:
+            Fn::GetAtt:
+            - WorkQueue
+            - QueueName
+      Environment:
+        Variables:
+          QUEUE_URL:
+            Ref: WorkQueue
+    Metadata:
+      SamResourceId: SqsBatchReceiveFunction
+  TransformLoadFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName:
+        Fn::Sub: ${ProjectPrefix}-transform-load
+      Handler: handler.lambda_handler
+      CodeUri: TransformLoadFunction
+      Policies:
+      - S3ReadPolicy:
+          BucketName:
+            Ref: RawBucket
+      - S3WritePolicy:
+          BucketName:
+            Ref: CuratedBucket
+      Environment:
+        Variables:
+          RAW_BUCKET:
+            Ref: RawBucket
+          CURATED_BUCKET:
+            Ref: CuratedBucket
+    Metadata:
+      SamResourceId: TransformLoadFunction
+  StateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: states.amazonaws.com
+          Action: sts:AssumeRole
+      Policies:
+      - PolicyName: sfn-invoke-lambdas
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource:
+            - Fn::GetAtt:
+              - SqsBatchReceiveFunction
+              - Arn
+            - Fn::GetAtt:
+              - TransformLoadFunction
+              - Arn
+  EtlStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name:
+        Fn::Sub: ${ProjectPrefix}-etl
+      Role:
+        Fn::GetAtt:
+        - StateMachineRole
+        - Arn
+      DefinitionUri: ../../statemachine.asl.json
+      DefinitionSubstitutions:
+        SqsBatchReceiveArn:
+          Fn::GetAtt:
+          - SqsBatchReceiveFunction
+          - Arn
+        TransformLoadArn:
+          Fn::GetAtt:
+          - TransformLoadFunction
+          - Arn
+Outputs:
+  RawBucketName:
+    Value:
+      Ref: RawBucket
+  CuratedBucketName:
+    Value:
+      Ref: CuratedBucket
+  WorkQueueUrl:
+    Value:
+      Ref: WorkQueue
+  StateMachineArn:
+    Value:
+      Ref: EtlStateMachine

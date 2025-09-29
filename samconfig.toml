@@ -1,0 +1,11 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "mini-etl"
+resolve_s3 = true
+s3_prefix = "mini-etl"
+region = "us-west-1"
+profile = "mini-etl"
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "ProjectPrefix=\"mini-etl\""
+image_repositories = []

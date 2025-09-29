@@ -1,0 +1,4 @@
+name,city,age,dept,notes,ignore_me
+Alice,Los Angeles,31,Sales," top performer ",x
+Bob,San Francisco,29,Support," new hire ",y
+Charlie,New York,41,Engineering," long timer ",z

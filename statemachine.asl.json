@@ -1,0 +1,52 @@
+{
+    "Comment": "Receive a batch from SQS, transform each item, then delete messages.",
+    "StartAt": "ReceiveBatch",
+    "States": {
+        "ReceiveBatch": {
+            "Type": "Task",
+            "Resource": "${SqsBatchReceiveArn}",
+            "ResultPath": "$.batch",
+            "Next": "HasMessages"
+        },
+        "HasMessages": {
+            "Type": "Choice",
+            "Choices": [
+                {
+                    "Variable": "$.batch.items",
+                    "IsPresent": true,
+                    "Next": "MapTransform"
+                }
+            ],
+            "Default": "Done"
+        },
+        "MapTransform": {
+            "Type": "Map",
+            "ItemsPath": "$.batch.items",
+            "MaxConcurrency": 2,
+            "Iterator": {
+                "StartAt": "TransformLoad",
+                "States": {
+                    "TransformLoad": {
+                        "Type": "Task",
+                        "Resource": "${TransformLoadArn}",
+                        "InputPath": "$",
+                        "End": true
+                    }
+                }
+            },
+            "Next": "AckDelete"
+        },
+        "AckDelete": {
+            "Type": "Task",
+            "Resource": "${SqsBatchReceiveArn}",
+            "Parameters": {
+                "delete": true,
+                "receipt_handles.$": "$.batch.receipt_handles"
+            },
+            "Next": "Done"
+        },
+        "Done": {
+            "Type": "Succeed"
+        }
+    }
+}

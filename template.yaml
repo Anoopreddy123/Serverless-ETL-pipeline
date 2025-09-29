@@ -1,0 +1,139 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: minimal S3 -> SQS -> Step Functions ETL (free-tier friendly)
+
+Globals:
+  Function:
+    Runtime: python3.11
+    MemorySize: 128
+    Timeout: 30
+    Architectures: [ arm64 ]
+
+Parameters:
+  ProjectPrefix:
+    Type: String
+    Default: mini-etl
+
+Resources:
+
+  # --- Buckets ---
+  RawBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectPrefix}-${AWS::AccountId}-raw"
+
+  CuratedBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectPrefix}-${AWS::AccountId}-curated"
+
+  # --- Queues ---
+  Dlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${ProjectPrefix}-dlq"
+
+  WorkQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${ProjectPrefix}-queue"
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt Dlq.Arn
+        maxReceiveCount: 3
+
+  # --- Lambdas ---
+  OnS3EnqueueFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectPrefix}-on-s3-enqueue"
+      Handler: handler.lambda_handler
+      CodeUri: lambdas/on_s3_enqueue/
+      Policies:
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt WorkQueue.QueueName
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref WorkQueue
+      Events:
+        S3Put:
+          Type: S3
+          Properties:
+            Bucket: !Ref RawBucket
+            Events: s3:ObjectCreated:*
+            # Optional prefix filter:
+            # Filter:
+            #   S3Key:
+            #     Rules:
+            #       - Name: prefix
+            #         Value: raw/
+
+  SqsBatchReceiveFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectPrefix}-sqs-batch-receive"
+      Handler: handler.lambda_handler
+      CodeUri: lambdas/sqs_batch_receive/
+      Policies:
+        - SQSPollerPolicy:
+            QueueName: !GetAtt WorkQueue.QueueName
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref WorkQueue
+
+  TransformLoadFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${ProjectPrefix}-transform-load"
+      Handler: handler.lambda_handler
+      CodeUri: lambdas/transform_load/
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref RawBucket     # <-- FIX: use !Ref, not !GetAtt ... BucketName
+        - S3WritePolicy:
+            BucketName: !Ref CuratedBucket # <-- FIX: use !Ref, not !GetAtt ... BucketName
+      Environment:
+        Variables:
+          RAW_BUCKET: !Ref RawBucket
+          CURATED_BUCKET: !Ref CuratedBucket
+
+  # --- State machine + role ---
+  StateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      # RoleName intentionally omitted to avoid CAPABILITY_NAMED_IAM requirement
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: states.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: sfn-invoke-lambdas
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !GetAtt SqsBatchReceiveFunction.Arn
+                  - !GetAtt TransformLoadFunction.Arn
+
+  EtlStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub "${ProjectPrefix}-etl"
+      Role: !GetAtt StateMachineRole.Arn
+      DefinitionUri: statemachine.asl.json
+      DefinitionSubstitutions:
+        SqsBatchReceiveArn: !GetAtt SqsBatchReceiveFunction.Arn
+        TransformLoadArn: !GetAtt TransformLoadFunction.Arn
+
+Outputs:
+  RawBucketName:
+    Value: !Ref RawBucket
+  CuratedBucketName:
+    Value: !Ref CuratedBucket
+  WorkQueueUrl:
+    Value: !Ref WorkQueue
+  StateMachineArn:
+    Value: !Ref EtlStateMachine
